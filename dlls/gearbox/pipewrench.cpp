@@ -71,6 +71,7 @@ void CPipeWrench::Spawn()
 
 void CPipeWrench::Precache(void)
 {
+	PRECACHE_SOUND( "weapons/cbar_draw.wav" ); // VR deploy, see Deploy
 	PRECACHE_MODEL("models/v_pipe_wrench.mdl");
 	PRECACHE_MODEL("models/w_pipe_wrench.mdl");
 	PRECACHE_MODEL("models/p_pipe_wrench.mdl");
@@ -110,7 +111,14 @@ int CPipeWrench::GetItemInfo(ItemInfo *p)
 BOOL CPipeWrench::Deploy()
 {
 	m_iSwingMode = 0;
-	return DefaultDeploy("models/v_pipe_wrench.mdl", "models/p_pipe_wrench.mdl", PIPEWRENCH_DRAW, "pipewrench");
+	// VR: the wrench comes out ready in the hand (grabbed from the shoulder), no 0.7 s draw animation;
+	// the draw sound it carries (patch-weapon-models.py) is played here instead
+	const BOOL vrReady = m_pPlayer->HasFreshVRPose();
+#if !CLIENT_DLL
+	if( vrReady )
+		EMIT_SOUND( ENT( m_pPlayer->pev ), CHAN_ITEM, "weapons/cbar_draw.wav", 1.0f, ATTN_NORM );
+#endif
+	return DefaultDeploy("models/v_pipe_wrench.mdl", "models/p_pipe_wrench.mdl", vrReady ? PIPEWRENCH_IDLE1 : PIPEWRENCH_DRAW, "pipewrench");
 }
 
 void CPipeWrench::Holster(int skiplocal /* = 0 */)
@@ -471,9 +479,17 @@ void CPipeWrench::CheckPhysicalSwing(float speed)
 {
 	TraceResult tr;
 	UTIL_MakeVectors(m_pPlayer->GetWeaponViewAngles());
-	const Vector vecSrc = m_pPlayer->GetWeaponPosition();
+	Vector vecSrc = m_pPlayer->GetWeaponPosition();
 	const Vector vecEnd = vecSrc + gpGlobals->v_up * PIPEWRENCH_PHYSICAL_LENGTH;
 	UTIL_TraceLine(vecSrc, vecEnd, dont_ignore_monsters, ENT(m_pPlayer->pev), &tr);
+	// The hand is often already inside the wall or crate when the swing gets fast enough
+	// (arms reach past the player hull), so the trace started solid and the hit was lost:
+	// no damage, no sound. Then trace from the eyes to the head of the weapon instead.
+	if (tr.fStartSolid || tr.fAllSolid)
+	{
+		vecSrc = m_pPlayer->EyePosition();
+		UTIL_TraceLine(vecSrc, vecEnd, dont_ignore_monsters, ENT(m_pPlayer->pev), &tr);
+	}
 	if (tr.fStartSolid || tr.fAllSolid || tr.flFraction >= 1.0f)
 		return;
 
@@ -483,7 +499,7 @@ void CPipeWrench::CheckPhysicalSwing(float speed)
 	RememberHitEntityThisSwing(pEntity);
 	m_flPhysicalHitCount += 1.0f;
 	ClearMultiDamage();
-	pEntity->TraceAttack(m_pPlayer->pev, gSkillData.plrDmgPWrench * (speed / PIPEWRENCH_MIN_PHYSICAL_SWING_SPEED) /
+	pEntity->TraceAttack(m_pPlayer->pev, gSkillData.plrDmgPWrench * Q_min( speed / PIPEWRENCH_MIN_PHYSICAL_SWING_SPEED, 2.0f ) / // capped like the crowbar
 		m_flPhysicalHitCount, gpGlobals->v_up, &tr, DMG_CLUB);
 	ApplyMultiDamage(m_pPlayer->pev, m_pPlayer->pev);
 

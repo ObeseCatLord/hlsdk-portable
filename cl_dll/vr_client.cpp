@@ -5,6 +5,8 @@
 #include "util_vector.h"
 #include "entity_types.h"
 #include "vr_client.h"
+#include "com_model.h"
+#include "pm_defs.h"
 
 #include <float.h>
 #include <math.h>
@@ -22,6 +24,7 @@
 #define WEAPON_PENGUIN 21
 #define WEAPON_PIPEWRENCH 22
 #define WEAPON_SNIPERRIFLE 24
+#define WEAPON_SPORELAUNCHER 25
 
 static vr_client_frame_t g_vrFrame;
 static vr_client_engine_api_t g_vrEngineAPI;
@@ -39,6 +42,13 @@ static int g_vrTorchModelIndex;
 static cl_entity_t g_vrHandEntities[VR_CLIENT_MAX_HANDS];
 static struct model_s *g_vrHandModels[VR_CLIENT_MAX_HANDS];
 static int g_vrHandModelIndices[VR_CLIENT_MAX_HANDS];
+static int g_vrClimbing[VR_CLIENT_MAX_HANDS];     /* this hand holds a ladder, see VR_UpdateClimbing */
+static float g_vrClimbReleaseTime;
+static int g_vrLadderLetGo;                        /* hands let go of a ladder: no stock ladder hold yet */
+static Vector g_vrEyeOrigin;                       /* simulated origin + view height of the last frame */
+static int g_vrEyeOriginValid;
+
+extern "C" playermove_t *pmove;
 
 typedef struct vr_weapon_pose_s
 {
@@ -66,8 +76,13 @@ static void VR_ClearFrame()
 	g_vrScopeEngaged = 0;
 	g_vrScopeAnglesValid = 0;
 	g_vrCachedWeaponPoseValid = 0;
+	memset( g_vrClimbing, 0, sizeof( g_vrClimbing ));
+	g_vrLadderLetGo = 0;
+	g_vrClimbReleaseTime = 0.0f;
+	g_vrEyeOriginValid = 0;
 	gEngfuncs.Cvar_SetValue( "vr_weapon_stabilised", 0.0f );
 	gEngfuncs.Cvar_SetValue( "vr_scope_engaged", 0.0f );
+	gEngfuncs.Cvar_SetValue( "vr_climbing", 0.0f );
 }
 
 static void VR_ReleaseScopeButton()
@@ -144,6 +159,44 @@ static void VR_TransformPose( const vr_client_pose_t &pose, float bodyYaw, Vecto
 
 	position = VR_RotateYaw( pose.position, bodyYaw );
 	VR_BasisAngles( forward, right, up, angles );
+}
+
+/* Angles of a pose tilted nose-down by downDegrees about its own right axis. The grip correction
+ * used to be added to the Euler pitch, which near straight up/down (gimbal lock: yaw and roll
+ * become the same rotation, yaw jumps with tiny hand moves) tilted the gun towards a random
+ * direction - aiming steeply up went all over the place. */
+static void VR_TransformPoseTilted( const vr_client_pose_t &pose, float bodyYaw, float downDegrees, Vector &angles )
+{
+	const float a = downDegrees * (float)M_PI / 180.0f;
+	const Vector forward = VR_RotateYaw( pose.forward, bodyYaw );
+	const Vector right = VR_RotateYaw( pose.right, bodyYaw );
+	const Vector up = VR_RotateYaw( pose.up, bodyYaw );
+
+	VR_BasisAngles( forward * cosf( a ) - up * sinf( a ), right, up * cosf( a ) + forward * sinf( a ), angles );
+}
+
+/* Studio models keep the Quake pitch convention (positive = nose up) and the
+ * renderer negates it again (StudioSetUpTransform), like view.cpp does for the
+ * stock viewmodel. VR poses are view angles, so flip pitch for model entities. */
+static Vector VR_ModelAngles( const Vector &viewAngles )
+{
+	return Vector( -viewAngles[PITCH], viewAngles[YAW], viewAngles[ROLL] );
+}
+
+/* The usercmd sidecar packs angles as int16 at 1/128 degree, i.e. +-256 degrees. VectorAngles
+ * returns 0..360 (the two-handed aim), so pitch just below level (~350) or yaw past 256 was
+ * clamped and the server fired somewhere else than the gun pointed. Wrap to -180..180 first. */
+static Vector VR_WrapAngles( const Vector &angles )
+{
+	Vector wrapped;
+	for( int index = 0; index < 3; ++index )
+	{
+		float value = fmodf( angles[index] + 180.0f, 360.0f );
+		if( value < 0.0f )
+			value += 360.0f;
+		wrapped[index] = value - 180.0f;
+	}
+	return wrapped;
 }
 
 static int VR_IsFiniteVector( const Vector &vector )
@@ -223,6 +276,33 @@ static int VR_ParseCommandFloat( const char *text, float &value )
 	return value == value;
 }
 
+static int VR_GetWeaponPose( float bodyYaw, float frametime, vr_weapon_pose_t *pose );
+void VR_RefreshLaserSight( const float *origin, const float *viewAngles ); /* hl/hl_weapons.cpp */
+
+/* Debug: gun pose vs hand and viewmodel animation, for "gun sits wrong after a weapon switch". */
+static void VR_WeaponInfoCommand()
+{
+	cl_entity_t *view = gEngfuncs.GetViewModel();
+	cl_entity_t *player = gEngfuncs.GetLocalPlayer();
+	const int dominant = VR_GetDominantHand();
+	vr_weapon_pose_t pose;
+
+	gEngfuncs.Con_Printf( "weapon id %ld, model %s, sequence %d, frame %.1f, animtime %.2f (now %.2f)\n",
+		g_vrCurrentWeapon, view && view->model ? view->model->name : "-", view ? view->curstate.sequence : -1,
+		view ? view->curstate.frame : 0.0f, view ? view->curstate.animtime : 0.0f, gEngfuncs.GetClientTime() );
+	if( !player || !VR_GetWeaponPose( player->angles[YAW], 0.0f, &pose ))
+	{
+		gEngfuncs.Con_Printf( "no VR weapon pose\n" );
+		return;
+	}
+	gEngfuncs.Con_Printf( "aim hand %d offset %.1f %.1f %.1f angles %.1f %.1f %.1f stabilised %d\n", dominant,
+		pose.weaponOffset.x, pose.weaponOffset.y, pose.weaponOffset.z,
+		pose.weaponAngles.x, pose.weaponAngles.y, pose.weaponAngles.z, pose.stabilised );
+	if( view )
+		gEngfuncs.Con_Printf( "viewmodel origin %.1f %.1f %.1f angles %.1f %.1f %.1f\n",
+			view->origin[0], view->origin[1], view->origin[2], view->angles[0], view->angles[1], view->angles[2] );
+}
+
 static void VR_ServerHapticCommand()
 {
 	float duration, handValue, amplitude;
@@ -253,16 +333,32 @@ void VR_Init()
 	CVAR_CREATE( "vr_crowbar_pitchadjust", "-25", FCVAR_ARCHIVE );
 	CVAR_CREATE( "vr_weapon_recoil", "0", FCVAR_ARCHIVE );
 	CVAR_CREATE( "vr_weapon_stabilised", "0", 0 );
+	CVAR_CREATE( "vr_hand_ladders", "1", FCVAR_ARCHIVE ); // grip a ladder with a hand and pull to climb; 2 = hands only
+	CVAR_CREATE( "vr_climbing", "0", 0 ); // bit 1 weapon hand, bit 2 off hand holds a ladder (read by the engine)
 	CVAR_CREATE( "vr_scope_engaged", "0", 0 );
 	CVAR_CREATE( "vr_scope_stabilise", "1", FCVAR_ARCHIVE );
 	CVAR_CREATE( "vr_flashlight_model", "1", FCVAR_ARCHIVE );
 	CVAR_CREATE( "vr_hand_model", "1", FCVAR_ARCHIVE );
 	CVAR_CREATE( "vr_mirror_weapons", "0", FCVAR_ARCHIVE );
+	CVAR_CREATE( "vr_laser_width", "0.3", FCVAR_ARCHIVE ); // gun laser beam width (was a fixed 0.75)
+	CVAR_CREATE( "vr_laser_dot_scale", "0.08", FCVAR_ARCHIVE ); // laser dot sprite scale (was a fixed 0.5)
+	CVAR_CREATE( "vr_hud_health_rect", "", 0 ); // published by VR_HudBoxPublish, read by the renderer
+	CVAR_CREATE( "vr_hud_suit_rect", "", 0 );
+	CVAR_CREATE( "vr_hud_ammo_rect", "", 0 );
+	CVAR_CREATE( "vr_hud_damage_rect", "", 0 );
+	CVAR_CREATE( "vr_hud_flashlight_rect", "", 0 );
+	CVAR_CREATE( "vr_hud_weapons_rect", "", 0 );
+	CVAR_CREATE( "vr_hud_weapons2_rect", "", 0 );
+	CVAR_CREATE( "vr_hud_weapons3_rect", "", 0 );
+	CVAR_CREATE( "vr_weapon_pointer_cursor", "", 0 ); // set by the renderer: "x y" HUD pixels the weapon hand points at on the grid
 	CVAR_CREATE( "vr_weapon_backface_culling", "0", FCVAR_ARCHIVE );
 	CVAR_CREATE( "vr_headtorch", "0", FCVAR_ARCHIVE );
+	CVAR_CREATE( "vr_nightvision_tint", "1", FCVAR_ARCHIVE );
+	CVAR_CREATE( "vr_nightvision_backing", "0.95", FCVAR_ARCHIVE );
 	CVAR_CREATE( "vr_reversetorch", "0", FCVAR_ARCHIVE );
 	CVAR_CREATE( "hand", "0", FCVAR_ARCHIVE );
 	gEngfuncs.pfnAddCommand( "vr_haptic", VR_ServerHapticCommand );
+	gEngfuncs.pfnAddCommand( "vr_weaponinfo", VR_WeaponInfoCommand );
 	g_vrInitialised = 1;
 }
 
@@ -281,6 +377,81 @@ void VR_UpdateCurrentWeapon( long weapon )
 int VR_IsActive()
 {
 	return ( g_vrFrame.flags & VR_CLIENT_FRAME_ACTIVE ) != 0;
+}
+
+static struct
+{
+	int x0, y0, x1, y1;
+	bool valid;
+	char published[64];
+} g_vrHudBoxes[VR_HUD_BOX_COUNT];
+static const char *const g_vrHudBoxCvars[VR_HUD_BOX_COUNT] = { "vr_hud_health_rect", "vr_hud_suit_rect", "vr_hud_ammo_rect",
+	"vr_hud_damage_rect", "vr_hud_flashlight_rect", "vr_hud_weapons_rect", "vr_hud_weapons2_rect", "vr_hud_weapons3_rect" };
+
+int VR_HandHudActive()
+{
+	return VR_IsActive() && gEngfuncs.pfnGetCvarFloat( "vr_hud_hands" ) != 0.0f;
+}
+
+void VR_HudBoxBegin()
+{
+	for( int i = 0; i < VR_HUD_BOX_COUNT; ++i )
+		g_vrHudBoxes[i].valid = false;
+}
+
+void VR_HudBoxAdd( int box, int x, int y, int width, int height )
+{
+	if( box < 0 || box >= VR_HUD_BOX_COUNT || width <= 0 || height <= 0 )
+		return;
+	if( !g_vrHudBoxes[box].valid )
+	{
+		g_vrHudBoxes[box].x0 = x;
+		g_vrHudBoxes[box].y0 = y;
+		g_vrHudBoxes[box].x1 = x + width;
+		g_vrHudBoxes[box].y1 = y + height;
+		g_vrHudBoxes[box].valid = true;
+		return;
+	}
+	g_vrHudBoxes[box].x0 = Q_min( g_vrHudBoxes[box].x0, x );
+	g_vrHudBoxes[box].y0 = Q_min( g_vrHudBoxes[box].y0, y );
+	g_vrHudBoxes[box].x1 = Q_max( g_vrHudBoxes[box].x1, x + width );
+	g_vrHudBoxes[box].y1 = Q_max( g_vrHudBoxes[box].y1, y + height );
+}
+
+/* "x y width height screenwidth screenheight" in HUD pixels, or "" when nothing was drawn (or the hand HUD is
+ * off). Only written when it changes. */
+void VR_HudBoxPublish()
+{
+	const int active = VR_HandHudActive();
+
+	for( int i = 0; i < VR_HUD_BOX_COUNT; ++i )
+	{
+		char value[64] = "";
+
+		/* the weapon grid only exists for the hand panel, so it does not depend on vr_hud_hands */
+		if(( i >= VR_HUD_BOX_WEAPONS ? VR_IsActive() : active ) && g_vrHudBoxes[i].valid )
+			snprintf( value, sizeof( value ), "%d %d %d %d %d %d", g_vrHudBoxes[i].x0, g_vrHudBoxes[i].y0,
+				g_vrHudBoxes[i].x1 - g_vrHudBoxes[i].x0, g_vrHudBoxes[i].y1 - g_vrHudBoxes[i].y0, ScreenWidth, ScreenHeight );
+		if( strcmp( value, g_vrHudBoxes[i].published ))
+		{
+			gEngfuncs.Cvar_Set( g_vrHudBoxCvars[i], value );
+			snprintf( g_vrHudBoxes[i].published, sizeof( g_vrHudBoxes[i].published ), "%s", value );
+		}
+	}
+}
+
+int VR_GetWeaponAim( float *origin, float *angles )
+{
+	cl_entity_t *viewmodel;
+
+	if( !VR_IsActive() || !( viewmodel = gEngfuncs.GetViewModel() ) || !viewmodel->model )
+		return 0;
+	VectorCopy( viewmodel->curstate.origin, origin );
+	/* the viewmodel carries model angles (pitch negated, VR_ModelAngles) */
+	angles[PITCH] = -viewmodel->curstate.angles[PITCH];
+	angles[YAW] = viewmodel->curstate.angles[YAW];
+	angles[ROLL] = 0.0f;
+	return 1;
 }
 
 int VR_GetDominantHand()
@@ -314,8 +485,25 @@ static int VR_IsScopeWeapon( long weapon )
 	return weapon == WEAPON_CROSSBOW || weapon == WEAPON_SNIPERRIFLE;
 }
 
+/* Where the zoom lens sits on the weapon model's own scope: its eyepiece in the gun's frame (forward, right,
+ * up from the gun origin, game units) and its diameter - read off the idle pose of the view model. The engine
+ * puts the lens there (vr_scope_mount); empty = on the aim line in front of the eye. */
+static const char *VR_ScopeMount( long weapon )
+{
+	if( weapon == WEAPON_SNIPERRIFLE )
+		return "-5 0 2.8 2.4"; /* v_m40a1.mdl: scope tube 2.6 across, eyepiece 5 behind the grip */
+	return "";
+}
+
 static void VR_UpdateScope( float bodyYaw, const Vector &weaponOffset, int stabilised )
 {
+	static long mountWeapon = -1;
+	if( mountWeapon != g_vrCurrentWeapon )
+	{
+		mountWeapon = g_vrCurrentWeapon;
+		gEngfuncs.Cvar_Set( "vr_scope_mount", (char *)VR_ScopeMount( g_vrCurrentWeapon ));
+	}
+
 	Vector headOffset;
 	Vector unusedAngles;
 	float minimumScale;
@@ -388,17 +576,50 @@ static int VR_ResolveWeaponPose( float bodyYaw, float frametime, vr_weapon_pose_
 	separationMinimum = g_vrFrame.world_scale > 0.0f ? g_vrFrame.world_scale * 0.15f : 1.0f;
 	separationMaximum = g_vrFrame.world_scale > 0.0f ? g_vrFrame.world_scale * 0.50f : 20.0f;
 	separationLength = separation.Length();
+	/* a hand holding a ladder is climbing, not steadying the gun */
 	pose->stabilised = ( support->flags & VR_CLIENT_HAND_AIM_VALID ) &&
-		( support->flags & VR_CLIENT_HAND_SQUEEZE_PRESSED ) &&
+		( support->flags & VR_CLIENT_HAND_SQUEEZE_PRESSED ) && !g_vrClimbing[offhand] && !g_vrClimbing[dominant] &&
 		separationLength > separationMinimum && separationLength < separationMaximum;
 	gEngfuncs.Cvar_SetValue( "vr_weapon_stabilised", pose->stabilised ? 1.0f : 0.0f );
 	if( pose->stabilised )
-		VectorAngles( separation, pose->weaponAngles );
+	{
+		/* The barrel follows the line between the hands; the roll comes from the gun hand (its up
+		 * axis squared onto that line), so tilting the wrist cants the gun as it does one-handed.
+		 * VectorAngles alone has no roll - the gun stayed upright when leaning round a corner. */
+		const Vector forward = separation / separationLength;
+		Vector up = VR_RotateYaw( weapon->aim.up, bodyYaw );
 
-	if( VR_IsMeleeWeapon( g_vrCurrentWeapon ) )
-		pose->weaponAngles[PITCH] += CVAR_GET_FLOAT( "vr_crowbar_pitchadjust" );
-	else if( !VR_IsThrowable( g_vrCurrentWeapon ) )
-		pose->weaponAngles[PITCH] += CVAR_GET_FLOAT( "vr_weapon_pitchadjust" );
+		up = up - forward * DotProduct( up, forward );
+		if( up.Length() > 0.1f )
+		{
+			up = up.Normalize();
+			VR_BasisAngles( forward, CrossProduct( forward, up ), up, pose->weaponAngles );
+		}
+		else
+		{
+			/* VectorAngles returns model-convention pitch (positive = up); these are view angles */
+			VectorAngles( separation, pose->weaponAngles );
+			pose->weaponAngles[PITCH] = -pose->weaponAngles[PITCH];
+		}
+	}
+
+	/* The pitch adjust cvars use Lambda1VR's model convention (negative = tilt
+	 * down); weaponAngles are view angles here (positive = down), hence -=. */
+	/* The adjust corrects the one-handed grip (the controller's aim ray points up relative to a
+	 * pistol grip). Two-handed, the gun follows the line between the hands, which already is the
+	 * barrel direction - applying it there aimed the gun ~20 degrees low. */
+	{
+		float adjust = 0.0f;
+		if( pose->stabilised )
+			;
+		else if( VR_IsMeleeWeapon( g_vrCurrentWeapon ))
+			adjust = CVAR_GET_FLOAT( "vr_crowbar_pitchadjust" );
+		else if( !VR_IsThrowable( g_vrCurrentWeapon ) )
+			adjust = CVAR_GET_FLOAT( "vr_weapon_pitchadjust" );
+		/* negative adjust = nose down; applied about the controller's own right axis */
+		if( adjust != 0.0f )
+			VR_TransformPoseTilted( weapon->aim, bodyYaw, -adjust, pose->weaponAngles );
+	}
 
 	VR_UpdateScope( bodyYaw, pose->weaponOffset, pose->stabilised );
 	if( g_vrScopeEngaged && CVAR_GET_FLOAT( "vr_scope_stabilise" ) != 0.0f )
@@ -432,14 +653,31 @@ static int VR_GetWeaponPose( float bodyYaw, float frametime, vr_weapon_pose_t *p
 	return 1;
 }
 
+/* The engine's model slots are reassigned when a new game starts after a menu background
+ * map (Opposing Force's ofboot0), so a cached model_t can end up holding another model
+ * (the hands drew as the crossbow clip). Look the model up again unless the cached one
+ * still has the right name. */
+static struct model_s *VR_ClientModel( struct model_s *cached, const char *name, int *index )
+{
+	if( cached && !strcmp( cached->name, name ))
+		return cached;
+	return gEngfuncs.CL_LoadModel( name, index );
+}
+
+/* Opposing Force has night vision goggles instead of a flashlight, so the off-hand
+ * stays a hand rather than holding the torch model. */
+static int VR_OffHandHasTorch( void )
+{
+	return 0;
+}
+
 static void VR_AddTorchModel( const Vector &origin, const Vector &angles )
 {
-	if( !gHUD.m_Flash.HasFlashlight() || !CVAR_GET_FLOAT( "vr_flashlight_model" ) ||
+	if( !VR_OffHandHasTorch() || !CVAR_GET_FLOAT( "vr_flashlight_model" ) ||
 		!gEngfuncs.CL_LoadModel || !gEngfuncs.CL_CreateVisibleEntity )
 		return;
 
-	if( !g_vrTorchModel )
-		g_vrTorchModel = gEngfuncs.CL_LoadModel( "models/v_torch.mdl", &g_vrTorchModelIndex );
+	g_vrTorchModel = VR_ClientModel( g_vrTorchModel, "models/v_torch.mdl", &g_vrTorchModelIndex );
 	if( !g_vrTorchModel )
 		return;
 
@@ -450,8 +688,8 @@ static void VR_AddTorchModel( const Vector &origin, const Vector &angles )
 	g_vrTorchEntity.curstate.rendermode = kRenderNormal;
 	VectorCopy( origin, g_vrTorchEntity.origin );
 	VectorCopy( origin, g_vrTorchEntity.curstate.origin );
-	VectorCopy( angles, g_vrTorchEntity.angles );
-	VectorCopy( angles, g_vrTorchEntity.curstate.angles );
+	VectorCopy( VR_ModelAngles( angles ), g_vrTorchEntity.angles );
+	VectorCopy( VR_ModelAngles( angles ), g_vrTorchEntity.curstate.angles );
 	gEngfuncs.CL_CreateVisibleEntity( ET_NORMAL, &g_vrTorchEntity );
 }
 
@@ -465,8 +703,7 @@ static void VR_AddHandModel( int hand, const Vector &origin, const Vector &angle
 		!gEngfuncs.CL_LoadModel || !gEngfuncs.CL_CreateVisibleEntity || !gEngfuncs.pfnAngleVectors )
 		return;
 
-	if( !g_vrHandModels[hand] )
-		g_vrHandModels[hand] = gEngfuncs.CL_LoadModel( "models/v_hand.mdl", &g_vrHandModelIndices[hand] );
+	g_vrHandModels[hand] = VR_ClientModel( g_vrHandModels[hand], "models/v_hand.mdl", &g_vrHandModelIndices[hand] );
 	if( !g_vrHandModels[hand] )
 		return;
 
@@ -482,14 +719,21 @@ static void VR_AddHandModel( int hand, const Vector &origin, const Vector &angle
 	entity->curstate.renderamt = 192;
 	VectorCopy( handOrigin, entity->origin );
 	VectorCopy( handOrigin, entity->curstate.origin );
-	VectorCopy( angles, entity->angles );
-	VectorCopy( angles, entity->curstate.angles );
+	VectorCopy( VR_ModelAngles( angles ), entity->angles );
+	VectorCopy( VR_ModelAngles( angles ), entity->curstate.angles );
 	gEngfuncs.CL_CreateVisibleEntity( ET_NORMAL, entity );
+}
+
+/* v_hand.mdl is a right hand only; the studio renderer mirrors the left one. */
+int VR_IsMirroredHandEntity( const struct cl_entity_s *entity )
+{
+	return entity && entity == &g_vrHandEntities[VR_CLIENT_HAND_LEFT];
 }
 
 static int VR_CanRenderPresentation( const ref_params_s *pparams )
 {
-	return pparams && !g_vrScopeEngaged && !pparams->intermission && !pparams->spectator && !pparams->onlyClientDraw &&
+	/* zoomed: hidden for the darkened-eyes scope; the scope lens (vr_scope_lens) keeps the hands and gun */
+	return pparams && ( !g_vrScopeEngaged || CVAR_GET_FLOAT( "vr_scope_lens" ) != 0.0f ) && !pparams->intermission && !pparams->spectator && !pparams->onlyClientDraw &&
 		pparams->health > 0 && pparams->viewentity == pparams->playernum + 1 &&
 		!gEngfuncs.IsSpectateOnly();
 }
@@ -519,27 +763,43 @@ void VR_UpdateViewmodel( struct ref_params_s *pparams )
 		gEngfuncs.Cvar_SetValue( "vr_scope_engaged", 0.0f );
 		return;
 	}
+	/* the eye as player movement sees it (origin + view_ofs), for the ladder test of the hands */
+	g_vrEyeOrigin = Vector( pparams->simorg ) + Vector( pparams->viewheight );
+	g_vrEyeOriginValid = 1;
 	if( !VR_GetWeaponPose( pparams->cl_viewangles[YAW], pparams->frametime, &pose ) )
 	{
 		return;
 	}
 
 	/* Keep the server pose fresh when off-hand tracking is unavailable. */
-	VR_SendPoseUpdate( pparams, Vector( pparams->vieworg ) + pose.weaponOffset, pose.weaponAngles, pose.weaponVelocity,
+	/* Server contract: weapon angles in model convention (GetWeaponViewAngles
+	 * negates pitch), off-hand angles in view convention (used as-is). */
+	VR_SendPoseUpdate( pparams, Vector( pparams->vieworg ) + pose.weaponOffset, VR_ModelAngles( pose.weaponAngles ), pose.weaponVelocity,
 		Vector( pparams->vieworg ) + pose.supportOffset, pose.supportAngles );
 
 	pose.weaponOffset = Vector( pparams->vieworg ) + pose.weaponOffset;
 	VectorCopy( pose.weaponOffset, viewmodel->origin );
 	VectorCopy( pose.weaponOffset, viewmodel->curstate.origin );
 	VectorCopy( pose.weaponOffset, viewmodel->latched.prevorigin );
-	VectorCopy( pose.weaponAngles, viewmodel->angles );
-	VectorCopy( pose.weaponAngles, viewmodel->curstate.angles );
-	VectorCopy( pose.weaponAngles, viewmodel->latched.prevangles );
+	VectorCopy( VR_ModelAngles( pose.weaponAngles ), viewmodel->angles );
+	VectorCopy( VR_ModelAngles( pose.weaponAngles ), viewmodel->curstate.angles );
+	VectorCopy( VR_ModelAngles( pose.weaponAngles ), viewmodel->latched.prevangles );
+	/* Spore Launcher: the reload spore hangs below the gun outside the reload (the hand that carried it is
+	 * gone); patch-weapon-models.py gives its body part an empty second submodel, shown except while
+	 * reload_load (sequence 3) carries the spore into the mouth */
+	if( g_vrCurrentWeapon == WEAPON_SPORELAUNCHER && viewmodel->model && !strcmp( viewmodel->model->name, "models/v_spore_launcher.mdl" ))
+		viewmodel->curstate.body = viewmodel->curstate.sequence == 3 ? 0 : 1;
+	/* Shotgun: the CS M3 shell hangs below the gun outside the reload (the hand that carried it is gone);
+	 * patch-weapon-models.py moves it into a body part of its own with an empty alternative, shown only
+	 * while start_reload (5) and reload (3) bring it to the port. A stock model has one body part: no-op. */
+	if( viewmodel->model && !strcmp( viewmodel->model->name, "models/v_shotgun.mdl" ))
+		viewmodel->curstate.body = viewmodel->curstate.sequence == 3 || viewmodel->curstate.sequence == 5 ? 0 : 1;
+	VR_RefreshLaserSight( pose.weaponOffset, pose.weaponAngles ); /* keep the laser on the gun this frame */
 	VectorCopy( pose.weaponVelocity, viewmodel->curstate.velocity );
 
 	if( VR_CanRenderPresentation( pparams ) )
 	{
-		const int hasFlashlight = gHUD.m_Flash.HasFlashlight();
+		const int hasFlashlight = VR_OffHandHasTorch();
 
 		/* Match Lambda1VR: the off-hand is empty only when it is neither
 		 * carrying the flashlight nor stabilising a weapon. */
@@ -556,11 +816,112 @@ void VR_UpdateViewmodel( struct ref_params_s *pparams )
 					vec3_t forward;
 					gEngfuncs.pfnAngleVectors( pose.supportAngles, forward, NULL, NULL );
 					VectorAngles( -Vector( forward ), pose.supportAngles );
+					pose.supportAngles[PITCH] = -pose.supportAngles[PITCH]; /* model -> view convention */
 				}
 				VR_AddTorchModel( Vector( pparams->vieworg ) + pose.supportOffset, pose.supportAngles );
 			}
 		}
 	}
+}
+
+/* Same box test as PM_VRLadderAtPoint (pm_shared.c), on the ladders the client's player movement
+ * was set up with this frame. above = how far above the ladder top still counts; up there a hand
+ * may also be VR_CLIMB_LEDGE_REACH out to the sides (on the floor past the edge). */
+#define VR_CLIMB_LEDGE_REACH 24.0f /* = pm_shared.c */
+static int VR_LadderAtPoint( const Vector &point, float margin, float above )
+{
+	if( !pmove )
+		return 0;
+	for( int i = 0; i < pmove->nummoveent; i++ )
+	{
+		physent_t *pe = &pmove->moveents[i];
+		vec3_t mins, maxs;
+		int j;
+
+		if( !pe->model || pe->skin != CONTENTS_LADDER || pmove->PM_GetModelType( pe->model ) != mod_brush )
+			continue;
+		pmove->PM_GetModelBounds( pe->model, mins, maxs );
+		const float side = above > 0.0f && point[2] > pe->origin[2] + maxs[2] ? VR_CLIMB_LEDGE_REACH : 0.0f;
+		for( j = 0; j < 3; j++ )
+		{
+			const float out = margin + ( j == 2 ? 0.0f : side );
+			if( point[j] < pe->origin[j] + mins[j] - out ||
+				point[j] > pe->origin[j] + maxs[j] + out + ( j == 2 ? above : 0.0f ))
+				break;
+		}
+		if( j == 3 )
+			return 1;
+	}
+	return 0;
+}
+
+/* A hand grabs a ladder when its grip is down while it is on the ladder - pressed there or held
+ * while reaching for it (the press had to land on the ladder; a moment early passed through) -
+ * except the off hand while it steadies the gun, so two-handed aim never snags one. It holds it
+ * while the grip stays down and the hand stays near it (36 units above the top: the ledge; a hand
+ * may also grab there while the other one holds the ladder). The
+ * server and prediction get this as CLIMB flags; the move itself is in pm_shared.c. */
+#define VR_CLIMB_GRAB_MARGIN 6.0f
+#define VR_CLIMB_HOLD_MARGIN 8.0f  /* = VR_CLIMB_HAND_MARGIN in pm_shared.c */
+#define VR_CLIMB_LEDGE_HEIGHT 36.0f
+#define VR_CLIMB_RELOAD_GUARD 0.4f /* s: a grip released on a ladder is no reload tap */
+
+static void VR_UpdateClimbing( const vr_weapon_pose_t &pose )
+{
+	const int dominant = VR_GetDominantHand();
+	const int offhand = dominant == VR_CLIENT_HAND_LEFT ? VR_CLIENT_HAND_RIGHT : VR_CLIENT_HAND_LEFT;
+	const int enabled = g_vrEyeOriginValid && CVAR_GET_FLOAT( "vr_hand_ladders" ) != 0.0f;
+	const float now = gEngfuncs.GetClientTime();
+	const int wasClimbing = g_vrClimbing[dominant] || g_vrClimbing[offhand];
+	/* hanging in the air (climbing out at the top): either hand may grab above a ladder's top; standing
+	 * next to a ladder's top only with the other hand already on it, so walking by never snags one */
+	const int airborne = pmove && pmove->onground == -1;
+	float climbing = 0.0f;
+
+	for( int role = 0; role < 2; role++ )
+	{
+		const int hand = role ? offhand : dominant;
+		const vr_client_hand_t *state = &g_vrFrame.hands[hand];
+		const int valid = enabled && ( state->flags & VR_CLIENT_HAND_AIM_VALID );
+		const int down = valid && ( state->flags & VR_CLIENT_HAND_SQUEEZE_PRESSED );
+		const Vector point = g_vrEyeOrigin + ( role ? pose.supportOffset : pose.weaponOffset );
+
+		const int other = role ? dominant : offhand;
+		/* with the other hand on the ladder or in the air, also above its top (onto the ledge) */
+		if( down && !g_vrClimbing[hand] && !( hand == offhand && pose.stabilised ) &&
+			VR_LadderAtPoint( point, VR_CLIMB_GRAB_MARGIN, g_vrClimbing[other] || airborne ? VR_CLIMB_LEDGE_HEIGHT : 0.0f ))
+		{
+			g_vrClimbing[hand] = 1;
+			VR_Haptic( 40.0f, hand, 0.6f );
+		}
+		else if( g_vrClimbing[hand] && ( !down || !VR_LadderAtPoint( point, VR_CLIMB_HOLD_MARGIN, VR_CLIMB_LEDGE_HEIGHT )))
+		{
+			g_vrClimbing[hand] = 0;
+			if( hand == dominant )
+				g_vrClimbReleaseTime = now;
+		}
+	}
+
+	/* client time restarts with every map/load: a release time from before that lies in the future
+	 * and blocked reload until the new map's clock caught up */
+	if( g_vrClimbReleaseTime > now )
+		g_vrClimbReleaseTime = 0.0f;
+	/* letting go with both hands drops the player, instead of the body clinging on by the stock ladder
+	 * rule while it is inside the ladder; the stick, a new grab or landing hands the ladder back */
+	if( g_vrClimbing[dominant] || g_vrClimbing[offhand] )
+		g_vrLadderLetGo = 0;
+	else if( wasClimbing )
+		g_vrLadderLetGo = 1;
+	if( g_vrLadderLetGo && (( pmove && pmove->onground != -1 ) ||
+		fabsf( g_vrFrame.hands[offhand].stick[0] ) > 0.3f || fabsf( g_vrFrame.hands[offhand].stick[1] ) > 0.3f ))
+		g_vrLadderLetGo = 0;
+
+	if( g_vrClimbing[dominant] || ( g_vrClimbReleaseTime > 0.0f && now - g_vrClimbReleaseTime < VR_CLIMB_RELOAD_GUARD ))
+		climbing += 1.0f;
+	if( g_vrClimbing[offhand] )
+		climbing += 2.0f;
+	if( CVAR_GET_FLOAT( "vr_climbing" ) != climbing )
+		gEngfuncs.Cvar_SetValue( "vr_climbing", climbing );
 }
 
 static int32_t VR_CLIENT_CALL VR_BuildUsercmdSidecar( const vr_client_usercmd_t *cmd,
@@ -574,6 +935,22 @@ static int32_t VR_CLIENT_CALL VR_BuildUsercmdSidecar( const vr_client_usercmd_t 
 	memset( sample, 0, sizeof( *sample ) );
 	if( !VR_GetWeaponPose( cmd->viewangles[YAW], cmd->frametime, &pose ) )
 		return 0;
+	pose.weaponAngles = VR_WrapAngles( VR_ModelAngles( pose.weaponAngles )); /* see VR_UpdateViewmodel */
+	pose.supportAngles = VR_WrapAngles( pose.supportAngles );
+	VR_UpdateClimbing( pose );
+	{
+		const int dominant = VR_GetDominantHand();
+		const int offhand = dominant == VR_CLIENT_HAND_LEFT ? VR_CLIENT_HAND_RIGHT : VR_CLIENT_HAND_LEFT;
+		const Vector offhandVelocity = VR_RotateYaw( g_vrFrame.hands[offhand].linear_velocity, cmd->viewangles[YAW] );
+		for( index = 0; index < 3; ++index )
+			sample->offhand_velocity[index] = VR_UsercmdSidecarQuantize( offhandVelocity[index], 8.0f );
+		if( g_vrClimbing[dominant] )
+			sample->flags |= VR_USERCMD_SIDECAR_CLIMB_WEAPON;
+		if( g_vrClimbing[offhand] )
+			sample->flags |= VR_USERCMD_SIDECAR_CLIMB_OFFHAND;
+		if( g_vrLadderLetGo || CVAR_GET_FLOAT( "vr_hand_ladders" ) == 2.0f )
+			sample->flags |= VR_USERCMD_SIDECAR_NO_LADDER_HOLD;
+	}
 	for( index = 0; index < 3; ++index )
 	{
 		sample->weapon_position[index] = VR_UsercmdSidecarQuantize( pose.weaponOffset[index], 8.0f );
@@ -583,7 +960,7 @@ static int32_t VR_CLIENT_CALL VR_BuildUsercmdSidecar( const vr_client_usercmd_t 
 		sample->offhand_angles[index] = VR_UsercmdSidecarQuantize( pose.supportAngles[index], 128.0f );
 	}
 	sample->version = VR_USERCMD_SIDECAR_VERSION;
-	sample->flags = VR_USERCMD_SIDECAR_POSE_VALID;
+	sample->flags |= VR_USERCMD_SIDECAR_POSE_VALID;
 	return 1;
 }
 

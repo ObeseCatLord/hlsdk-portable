@@ -224,6 +224,7 @@ public:
 	Vector GetWeaponAngles( void ) const;
 	Vector GetWeaponViewAngles( void ) const;
 	Vector GetWeaponVelocity( void ) const;
+	Vector GetThrowVelocity( float factor, float maxSpeed ) const;
 	Vector GetOffhandPosition( void ) const;
 	Vector GetOffhandAngles( void ) const;
 	BOOL IsWeaponUnderWater( void ) const;
@@ -437,8 +438,11 @@ private:
 	EHANDLE m_hLastLocalUsableEntityAlt;
 	BOOL m_bVRUsingEntity;
 	BOOL m_bVRUsingEntityAlt;
+	EHANDLE m_hVRTouchUse[2]; // what each hand (weapon, off hand) is touching, see VRTouchUse
 
 	void ClearVRUse2State( void );
+	void VRTouchUse( BOOL poseFresh );
+	void VRTouchUseHand( const Vector &hand, int index );
 	void ClearActionableHighlights( void );
 	void PlayerUseInternal( BOOL highlightActionables, const Vector &handOrigin,
 		const Vector &handAngles, BOOL useActive, BOOL usePressed, BOOL useReleased, BOOL offhand );
