@@ -110,6 +110,7 @@ public:
 	void Think( void );
 	void Reset( void );
 	int DrawWList( float flTime );
+	int DrawPointerWList( void );
 	int MsgFunc_CurWeapon( const char *pszName, int iSize, void *pbuf );
 	int MsgFunc_WeaponList( const char *pszName, int iSize, void *pbuf );
 	int MsgFunc_AmmoX( const char *pszName, int iSize, void *pbuf );
@@ -183,6 +184,7 @@ public:
 	int Init( void );
 	int VidInit( void );
 	int Draw( float flTime );
+	void Think();
 	int MsgFunc_Geiger( const char *pszName, int iSize, void *pbuf );
 	
 private:

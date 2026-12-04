@@ -63,6 +63,14 @@ void PM_VRBeginUsercmdSidecar( const vr_usercmd_sidecar_t *sample )
 	}
 }
 
+/* the client says a hand holds a ladder (PM_VRHandClimb checks it is near one) */
+static int PM_VRClimbing( void )
+{
+	return pm_vr_usercmd_sidecar_active && pm_vr_usercmd_sidecar.version == VR_USERCMD_SIDECAR_VERSION &&
+		( pm_vr_usercmd_sidecar.flags & VR_USERCMD_SIDECAR_POSE_VALID ) &&
+		( pm_vr_usercmd_sidecar.flags & VR_USERCMD_SIDECAR_CLIMB );
+}
+
 void PM_VREndUsercmdSidecar( void )
 {
 	memset( &pm_vr_usercmd_sidecar, 0, sizeof( pm_vr_usercmd_sidecar ));
@@ -140,6 +148,11 @@ static char grgszTextureName[CTEXTURESMAX][CBTEXTURENAMEMAX];
 static char grgchTextureType[CTEXTURESMAX];
 
 int g_onladder = 0;
+/* VR hand climbing this move: the hands' climb speed, -1 when not climbing by hand. A still hand's
+ * tracked velocity is never exactly 0, which the stock first-step rule (any speed with no step
+ * pending) turned into a ladder sound every 350 ms while hanging still. */
+static float pm_vr_climb_speed = -1.0f;
+#define VR_CLIMB_STEP_SPEED 15.0f	/* units/s, ~0.4 m/s: tracking noise of a still hand is far below */
 
 static void PM_InitTrace( trace_t *trace, const vec3_t end )
 {
@@ -660,6 +673,9 @@ void PM_UpdateStepSound( void )
 
 	// determine if we are on a ladder
 	fLadder = ( pmove->movetype == MOVETYPE_FLY );// IsOnLadder();
+
+	if( pm_vr_climb_speed >= 0.0f && pm_vr_climb_speed < VR_CLIMB_STEP_SPEED )
+		return;
 
 	// UNDONE: need defined numbers for run, walk, crouch, crouch run velocities!!!!	
 	if( ( pmove->flags & FL_DUCKING) || fLadder )
@@ -1689,7 +1705,9 @@ void PM_CatagorizePosition( void )
 	point[1] = pmove->origin[1];
 	point[2] = pmove->origin[2] - 2;
 
-	if( pmove->velocity[2] > 180 )   // Shooting up really fast.  Definitely not on ground.
+	// VR: a hand pulling the player up a ladder is slower than that; without this the player stays
+	// glued to the floor (the 2-unit drop below undoes each small step up)
+	if( pmove->velocity[2] > 180 || ( PM_VRClimbing() && pmove->velocity[2] > 0.0f ))   // Shooting up really fast.  Definitely not on ground.
 	{
 		pmove->onground = -1;
 	}
@@ -2209,6 +2227,8 @@ void PM_LadderMove( physent_t *pLadder )
 		float forward = 0, right = 0;
 		vec3_t vpn, v_right;
 		float flSpeed = MAX_CLIMB_SPEED;
+		int vrLadder = 0;
+		float vrLadderPitch = 0.0f;
 
 		// they shouldn't be able to move faster than their maxspeed
 		if( flSpeed > pmove->maxspeed )
@@ -2219,10 +2239,14 @@ void PM_LadderMove( physent_t *pLadder )
 			( pm_vr_usercmd_sidecar.flags & VR_USERCMD_SIDECAR_LADDER_VALID ))
 		{
 			vec3_t controllerAngles;
+			// Off-hand pitch picks up/down; the yaw is the movement heading (head or off-hand,
+			// set by the engine) so it matches the raw-stick forward/right buttons below.
 			controllerAngles[PITCH] = pm_vr_usercmd_sidecar.ladder_angles[0] * ( 1.0f / 128.0f );
 			controllerAngles[YAW] = pm_vr_usercmd_sidecar.ladder_angles[1] * ( 1.0f / 128.0f );
 			controllerAngles[ROLL] = 0.0f;
 			AngleVectors( controllerAngles, vpn, v_right, NULL );
+			vrLadder = 1;
+			vrLadderPitch = controllerAngles[PITCH];
 		}
 		else AngleVectors( pmove->angles, vpn, v_right, NULL );
 
@@ -2278,10 +2302,28 @@ void PM_LadderMove( physent_t *pLadder )
 				// because the velocity is a sum of the directional velocity and the converted
 				// velocity through the face of the ladder -- by design.
 				CrossProduct( trace.plane.normal, perp, tmp );
-				VectorMA( lateral, -normal, tmp, pmove->velocity );
-				if( onFloor && normal > 0 )	// On ground moving away from the ladder
+				if( vrLadder )
 				{
-					VectorMA( pmove->velocity, MAX_CLIMB_SPEED, trace.plane.normal, pmove->velocity );
+					// VR: stock HL turns the push *into* the ladder into "up" and adds the view's own
+					// vertical part, so looking down a natural 45-60 degrees nearly cancels out (descending
+					// crawled). Here forward climbs at full speed the way you look (down if looking more
+					// than 20 degrees down, else up), back the other way; sideways input still strafes.
+					vec3_t side;
+					float climb = forward * ( vrLadderPitch > 20.0f ? -1.0f : 1.0f );
+
+					VectorScale( v_right, right, side );
+					VectorMA( side, -DotProduct( side, trace.plane.normal ), trace.plane.normal, side );
+					VectorMA( side, climb, tmp, pmove->velocity );
+					if( onFloor && climb < 0 )	// at the bottom: step off backwards
+						VectorMA( pmove->velocity, MAX_CLIMB_SPEED, trace.plane.normal, pmove->velocity );
+				}
+				else
+				{
+					VectorMA( lateral, -normal, tmp, pmove->velocity );
+					if( onFloor && normal > 0 )	// On ground moving away from the ladder
+					{
+						VectorMA( pmove->velocity, MAX_CLIMB_SPEED, trace.plane.normal, pmove->velocity );
+					}
 				}
 				//pev->velocity = lateral - ( CrossProduct( trace.vecPlaneNormal, perp ) * normal );
 			}
@@ -2291,6 +2333,124 @@ void PM_LadderMove( physent_t *pLadder )
 			}
 		}
 	}
+}
+
+/* VR hand climbing (after the Half-Life: VR mod): a hand that holds a ladder - grip pressed with
+ * the hand on it, held since; the client DLL keeps that state and sends it as CLIMB flags - moves
+ * the player by the opposite of its own movement, so pulling a hand down lifts the player. Only
+ * the hands' velocities are used, so the command replays the same way in prediction. A held
+ * ladder counts 36 units higher, to pull up over the ledge at its top. */
+#define VR_CLIMB_HAND_MARGIN 8.0f
+#define VR_CLIMB_LEDGE_HEIGHT 36.0f
+#define VR_CLIMB_LEDGE_REACH 24.0f /* above the top a hand may also be this far out: on the floor past the edge */
+#define VR_CLIMB_MAX_SPEED 600.0f
+/* Mantle: pulling up with the feet this close to the ladder's top, the hands carry the player over it - forward
+ * towards the hands (they hold the top edge, in front) and up until the feet clear the lip. Pulling
+ * up alone left the body hanging at the edge; nothing moved it forward onto the floor above. */
+#define VR_CLIMB_MANTLE_REACH 24.0f
+#define VR_CLIMB_MANTLE_SPEED 170.0f
+#define VR_CLIMB_MANTLE_LIFT 120.0f
+
+static physent_t *PM_VRLadderAtPoint( const vec3_t point )
+{
+	int i, j;
+
+	for( i = 0; i < pmove->nummoveent; i++ )
+	{
+		physent_t *pe = &pmove->moveents[i];
+		vec3_t mins, maxs;
+
+		if( !pe->model || (modtype_t)pmove->PM_GetModelType( pe->model ) != mod_brush || pe->skin != CONTENTS_LADDER )
+			continue;
+		pmove->PM_GetModelBounds( pe->model, mins, maxs );
+		{
+			const float side = point[2] > pe->origin[2] + maxs[2] ? VR_CLIMB_LEDGE_REACH : 0.0f;
+			for( j = 0; j < 3; j++ )
+			{
+				const float above = j == 2 ? VR_CLIMB_LEDGE_HEIGHT : 0.0f;
+				const float out = VR_CLIMB_HAND_MARGIN + ( j == 2 ? 0.0f : side );
+				if( point[j] < pe->origin[j] + mins[j] - out ||
+					point[j] > pe->origin[j] + maxs[j] + out + above )
+					break;
+			}
+		}
+		if( j == 3 )
+			return pe;
+	}
+	return NULL;
+}
+
+static physent_t *PM_VRHandClimb( vec3_t velocity )
+{
+	const vr_usercmd_sidecar_t *sample = &pm_vr_usercmd_sidecar;
+	physent_t *ladder = NULL;
+	vec3_t eye, ahead = { 0.0f, 0.0f, 0.0f };
+	int hand, count = 0;
+	float speed;
+
+	VectorClear( velocity );
+	if( !PM_VRClimbing())
+		return NULL;
+
+	VectorAdd( pmove->origin, pmove->view_ofs, eye );
+	for( hand = 0; hand < 2; hand++ )
+	{
+		const int16_t *offset = hand ? sample->offhand_position : sample->weapon_position;
+		const int16_t *handVelocity = hand ? sample->offhand_velocity : sample->weapon_velocity;
+		vec3_t point;
+		physent_t *pe;
+		int i;
+
+		if( !( sample->flags & ( hand ? VR_USERCMD_SIDECAR_CLIMB_OFFHAND : VR_USERCMD_SIDECAR_CLIMB_WEAPON )))
+			continue;
+		for( i = 0; i < 3; i++ )
+			point[i] = eye[i] + offset[i] * ( 1.0f / 8.0f );
+		if( !( pe = PM_VRLadderAtPoint( point )))
+			continue;
+		ladder = pe;
+		for( i = 0; i < 3; i++ )
+			velocity[i] -= handVelocity[i] * ( 1.0f / 8.0f );
+		ahead[0] += offset[0] * ( 1.0f / 8.0f );
+		ahead[1] += offset[1] * ( 1.0f / 8.0f );
+		count++;
+	}
+	if( !count )
+		return NULL;
+
+	VectorScale( velocity, 1.0f / count, velocity );
+	speed = Length( velocity );
+	if( speed > VR_CLIMB_MAX_SPEED )
+		VectorScale( velocity, VR_CLIMB_MAX_SPEED / speed, velocity );
+
+	{
+		vec3_t mins, maxs;
+		float top, feet, distance;
+
+		pmove->PM_GetModelBounds( ladder->model, mins, maxs );
+		top = ladder->origin[2] + maxs[2];
+		feet = pmove->origin[2] + pmove->player_mins[pmove->usehull][2];
+		distance = sqrt( ahead[0] * ahead[0] + ahead[1] * ahead[1] );
+		// only while pulling up or pulling the body towards the hands (dragging it over the edge):
+		// hanging still or climbing down from the top is left alone
+		if( feet >= top - VR_CLIMB_MANTLE_REACH && distance > 4.0f * count &&
+			( velocity[2] > 20.0f || ( velocity[0] * ahead[0] + velocity[1] * ahead[1] ) > 20.0f * distance ))
+		{
+			velocity[0] = ahead[0] * VR_CLIMB_MANTLE_SPEED / distance;
+			velocity[1] = ahead[1] * VR_CLIMB_MANTLE_SPEED / distance;
+			if( feet < top + 2.0f && velocity[2] < VR_CLIMB_MANTLE_LIFT )
+				velocity[2] = VR_CLIMB_MANTLE_LIFT;
+		}
+	}
+	return ladder;
+}
+
+static void PM_VRClimbMove( const vec3_t velocity )
+{
+	if( pmove->movetype == MOVETYPE_NOCLIP )
+		return;
+	pmove->movetype = MOVETYPE_FLY;
+	pmove->gravity = 0;
+	VectorCopy( velocity, pmove->velocity );
 }
 
 physent_t *PM_Ladder( void )
@@ -2690,9 +2850,35 @@ void PM_Jump( void )
 		{
 			pmove->punchangle[0] = -5;
 
+			vec3_t ljdir;
+
+			// VR: the usercmd angles carry only the body yaw (stick turning); the head yaw is folded
+			// into forwardmove/sidemove instead, so stock HL's view-forward launch veers off by however
+			// far the player stands turned from the recenter direction. Launch where the stick moves
+			// (or, without stick input, along the current ground velocity).
+			VectorCopy( pmove->forward, ljdir );
+			if( pm_vr_usercmd_sidecar_active && pm_vr_usercmd_sidecar.version == VR_USERCMD_SIDECAR_VERSION )
+			{
+				float yaw = pmove->angles[YAW] * ( M_PI / 180.0f );
+				float fwd[2], rgt[2];
+
+				// flat axes: the body pitch is the head pitch here, which would shorten forward vs side
+				fwd[0] = cos( yaw ); fwd[1] = sin( yaw );
+				rgt[0] = fwd[1]; rgt[1] = -fwd[0];
+				for( i = 0; i < 2; i++ )
+					ljdir[i] = fwd[i] * pmove->cmd.forwardmove + rgt[i] * pmove->cmd.sidemove;
+				if( ljdir[0] * ljdir[0] + ljdir[1] * ljdir[1] < 1.0f )
+				{
+					ljdir[0] = pmove->velocity[0];
+					ljdir[1] = pmove->velocity[1];
+				}
+				ljdir[2] = 0.0f;
+				VectorNormalize( ljdir );
+			}
+
 			for( i = 0; i < 2; i++ )
 			{
-				pmove->velocity[i] = pmove->forward[i] * PLAYER_LONGJUMP_SPEED * 1.6f;
+				pmove->velocity[i] = ljdir[i] * PLAYER_LONGJUMP_SPEED * 1.6f;
 			}
 
 			pmove->velocity[2] = sqrt( 2.0f * 800.0f * 56.0f );
@@ -3049,6 +3235,8 @@ were contacted during the move.
 void PM_PlayerMove( qboolean server )
 {
 	physent_t *pLadder = NULL;
+	physent_t *vrClimbLadder = NULL;
+	vec3_t vrClimbVelocity;
 
 	// Are we running server code?
 	pmove->server = server;                
@@ -3107,12 +3295,22 @@ void PM_PlayerMove( qboolean server )
 	if( !pmove->dead && !( pmove->flags & FL_ONTRAIN ) )
 	{
 		pLadder = PM_Ladder();
+		// VR: a hand holding a ladder climbs (also when the body is not on it yet, or already above it);
+		// jump lets go
+		if( !( pmove->cmd.buttons & IN_JUMP ) && ( vrClimbLadder = PM_VRHandClimb( vrClimbVelocity )))
+			pLadder = vrClimbLadder;
+		// VR: hands-only climbing, or the hands just let go: the body does not cling to the ladder
+		else if( pLadder && pm_vr_usercmd_sidecar_active &&
+			( pm_vr_usercmd_sidecar.flags & VR_USERCMD_SIDECAR_POSE_VALID ) &&
+			( pm_vr_usercmd_sidecar.flags & VR_USERCMD_SIDECAR_NO_LADDER_HOLD ))
+			pLadder = NULL;
 		if( pLadder )
 		{
 			g_onladder = 1;
 		}
 	}
 
+	pm_vr_climb_speed = vrClimbLadder ? Length( vrClimbVelocity ) : -1.0f;
 	PM_UpdateStepSound();
 
 	PM_Duck();
@@ -3120,7 +3318,11 @@ void PM_PlayerMove( qboolean server )
 	// Don't run ladder code if dead or on a train
 	if( !pmove->dead && !( pmove->flags & FL_ONTRAIN ) )
 	{
-		if( pLadder )
+		if( vrClimbLadder )
+		{
+			PM_VRClimbMove( vrClimbVelocity );
+		}
+		else if( pLadder )
 		{
 			PM_LadderMove( pLadder );
 		}
