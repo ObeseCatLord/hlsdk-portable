@@ -400,14 +400,15 @@ Vector CBasePlayer::GetGunPosition()
 
 BOOL CBasePlayer::HasFreshVRPose( void ) const
 {
-	return m_flVRPoseTime >= 0.0f && gpGlobals->time >= m_flVRPoseTime &&
-		gpGlobals->time - m_flVRPoseTime <= VR_POSE_FRESHNESS;
+	// usercmds run at the client's timebase, which can be ahead of the server time that string
+	// commands (vruse2) run at, so a pose can look slightly "from the future": compare both ways
+	return m_flVRPoseTime >= 0.0f && fabs( gpGlobals->time - m_flVRPoseTime ) <= VR_POSE_FRESHNESS;
 }
 
 BOOL CBasePlayer::HasFreshUsercmdVRPose( void ) const
 {
-	return m_flVRUsercmdPoseTime >= 0.0f && gpGlobals->time >= m_flVRUsercmdPoseTime &&
-		gpGlobals->time - m_flVRUsercmdPoseTime <= VR_POSE_FRESHNESS;
+	return m_flVRUsercmdPoseTime >= 0.0f &&
+		fabs( gpGlobals->time - m_flVRUsercmdPoseTime ) <= VR_POSE_FRESHNESS;
 }
 
 Vector CBasePlayer::GetWeaponPosition( void ) const
@@ -430,6 +431,18 @@ Vector CBasePlayer::GetWeaponViewAngles( void ) const
 	}
 
 	return pev->v_angle;
+}
+
+// VR throws use the hand's real speed. Half-Life is ~40 units per metre with twice Earth's gravity, so the
+// stock factors (0.4-0.7x hand speed) gave a fifth of a stock throw; vr_throw_scale multiplies them, and
+// the result is capped near the stock maximum for that weapon.
+Vector CBasePlayer::GetThrowVelocity( float factor, float maxSpeed ) const
+{
+	Vector velocity = GetWeaponVelocity() * ( factor * Q_max( 0.1f, CVAR_GET_FLOAT( "vr_throw_scale" )));
+	const float speed = velocity.Length();
+	if( speed > maxSpeed )
+		velocity = velocity * ( maxSpeed / speed );
+	return velocity;
 }
 
 Vector CBasePlayer::GetWeaponVelocity( void ) const
@@ -1732,6 +1745,8 @@ void CBasePlayer::PlayerUse( void )
 	if( !highlightActionables )
 		ClearActionableHighlights();
 
+	VRTouchUse( poseFresh );
+
 	if( !highlightActionables && !primaryUseActive && !offhandUseActive )
 		return;
 
@@ -1785,6 +1800,74 @@ void CBasePlayer::PlayerUse( void )
 	m_bVRUse2Released = FALSE;
 }
 
+// A turned brush entity's absolute box spans its whole turning radius, far beyond the model. A mounted gun
+// (taken by touching it, see CFuncTank::ObjectCaps) is therefore only touched when the hand is in the
+// model's own box, rotated with the gun, so it does not take the use from a button next to it.
+static BOOL IsMountedGun( CBaseEntity *pObject )
+{
+	const char *classname = STRING( pObject->pev->classname );
+	return !strncmp( classname, "func_tank", 9 ) && strcmp( classname, "func_tankcontrols" );
+}
+
+static BOOL HandTouchesMountedGun( CBaseEntity *pObject, const Vector &hand )
+{
+	const float margin = 6.0f;
+	Vector forward, right, up;
+	UTIL_MakeVectorsPrivate( pObject->pev->angles, forward, right, up );
+	const Vector delta = hand - pObject->pev->origin;
+	const Vector local( DotProduct( delta, forward ), -DotProduct( delta, right ), DotProduct( delta, up ) );
+	const Vector &mins = pObject->pev->mins, &maxs = pObject->pev->maxs;
+	return local.x > mins.x - margin && local.x < maxs.x + margin &&
+		local.y > mins.y - margin && local.y < maxs.y + margin &&
+		local.z > mins.z - margin && local.z < maxs.z + margin;
+}
+
+// A dial can be split into a display part and a separate control: ba_xen5's tuner knobs on the desk
+// are display-only (SF_MOMENTARY_DOOR), and the dial that takes the use is a small hidden one under
+// the desk, ~44 units away, which flat HL reaches through its view cone from the eye. A hand touching
+// the display part therefore uses the control that shares its target (they all turn together).
+#define PLAYER_HAND_DIAL_CONTROL_RADIUS (float)64
+#define PLAYER_HAND_DIAL_DISPLAY_RADIUS (float)16 // ~40 cm around the knob
+
+static CBaseEntity *FindDialControl( CBaseEntity *pDisplay, const Vector &hand )
+{
+	if( !FClassnameIs( pDisplay->pev, "momentary_rot_button" ) || FStringNull( pDisplay->pev->target ) )
+		return NULL;
+
+	CBaseEntity *pControl = NULL;
+	float best = PLAYER_HAND_DIAL_CONTROL_RADIUS;
+	edict_t *pent = NULL;
+	while( !FNullEnt( pent = FIND_ENTITY_BY_STRING( pent, "target", STRING( pDisplay->pev->target ) ) ) )
+	{
+		CBaseEntity *pEntity = CBaseEntity::Instance( pent );
+		if( !pEntity || pEntity == pDisplay || !FClassnameIs( pEntity->pev, "momentary_rot_button" ) ||
+			!( pEntity->ObjectCaps() & FCAP_CONTINUOUS_USE ) )
+			continue;
+		const float distance = ( VecBModelOrigin( pEntity->pev ) - hand ).Length();
+		if( distance < best )
+		{
+			pControl = pEntity;
+			best = distance;
+		}
+	}
+	return pControl;
+}
+
+#define PLAYER_HAND_OBJECT_MARGIN (float)8
+
+static BOOL TraceEndsAtObject( const TraceResult &tr, CBaseEntity *pObject )
+{
+	float distance = 0.0f;
+	for( int i = 0; i < 3; i++ )
+	{
+		const float below = pObject->pev->absmin[i] - tr.vecEndPos[i];
+		const float above = tr.vecEndPos[i] - pObject->pev->absmax[i];
+		const float outside = Q_max( Q_max( below, above ), 0.0f );
+		distance += outside * outside;
+	}
+	return distance <= PLAYER_HAND_OBJECT_MARGIN * PLAYER_HAND_OBJECT_MARGIN;
+}
+
 #define PLAYER_HAND_SEARCH_RADIUS (float)64
 #define PLAYER_HAND_GESTURE_SEARCH_RADIUS (float)24
 
@@ -1804,16 +1887,55 @@ void CBasePlayer::PlayerUseInternal( BOOL highlightActionables, const Vector &ha
 	{
 		if( pObject->ObjectCaps() & ( FCAP_IMPULSE_USE | FCAP_CONTINUOUS_USE | FCAP_ONOFF_USE ) )
 		{
-			vecLOS = VecBModelOrigin( pObject->pev ) - handOrigin;
-			vecLOS = UTIL_ClampVectorToBox( vecLOS, pObject->pev->size * 0.5 );
-			if( DotProduct( vecLOS, gpGlobals->v_forward ) > flMaxDot )
+			float dot;
+			if( IsMountedGun( pObject ) )
+			{
+				if( !HandTouchesMountedGun( pObject, handOrigin ) )
+					continue;
+				dot = 1.0f;
+			}
+			else
+			{
+				vecLOS = VecBModelOrigin( pObject->pev ) - handOrigin;
+				const Vector half = pObject->pev->size * 0.5f;
+				// A hand inside the object's box (reaching into a gun's control volume, pressing deep into a
+				// button or onto a desk control) counts as a direct hit, whichever way it points. Tested here:
+				// UTIL_ClampVectorToBox normalizes, and the SDK's Normalize turns the zero vector into (0,0,1)
+				if( fabs( vecLOS.x ) <= half.x && fabs( vecLOS.y ) <= half.y && fabs( vecLOS.z ) <= half.z )
+					dot = 1.0f;
+				else
+					dot = DotProduct( UTIL_ClampVectorToBox( vecLOS, half ), gpGlobals->v_forward );
+			}
+			if( dot > flMaxDot )
 			{
 				pClosest = pObject;
-				flMaxDot = DotProduct( vecLOS, gpGlobals->v_forward );
+				flMaxDot = dot;
 			}
 		}
 	}
 	pObject = pClosest;
+
+	// no usable object: a display-only dial near the hand stands in for its control. Picked by the
+	// distance to its pivot (the knob): a turned dial's abs box spans its turning radius, which for
+	// the tall ba_xen5 knob models covers both knobs at once.
+	CBaseEntity *pDisplay = NULL;
+	if( !pObject )
+	{
+		CBaseEntity *pCandidate = NULL;
+		float best = PLAYER_HAND_DIAL_DISPLAY_RADIUS;
+		while( ( pCandidate = UTIL_FindEntityInSphere( pCandidate, handOrigin, PLAYER_HAND_DIAL_DISPLAY_RADIUS ) ) != NULL )
+		{
+			const float distance = ( pCandidate->pev->origin - handOrigin ).Length();
+			if( distance >= best )
+				continue;
+			CBaseEntity *pControl = FindDialControl( pCandidate, handOrigin );
+			if( !pControl )
+				continue;
+			pDisplay = pCandidate;
+			pObject = pControl;
+			best = distance;
+		}
+	}
 
 	EHANDLE *lastHandle = offhand ? &m_hLastLocalUsableEntityAlt : &m_hLastLocalUsableEntity;
 	BOOL *usingEntity = offhand ? &m_bVRUsingEntityAlt : &m_bVRUsingEntity;
@@ -1825,8 +1947,19 @@ void CBasePlayer::PlayerUseInternal( BOOL highlightActionables, const Vector &ha
 	}
 
 	TraceResult tr;
-	UTIL_TraceLine( handOrigin, EyePosition(), ignore_monsters, edict(), &tr );
-	if( pObject && !tr.fStartSolid && tr.flFraction == 1.0f )
+	// Line of sight from the eye to the hand, so the hand cannot use through a wall. Traced from
+	// the eye: a hand pressed against or into a button sits inside its brush, and a trace starting
+	// there is all-solid. Hitting the object itself on the way counts as reachable.
+	if( pObject )
+		UTIL_TraceLine( EyePosition(), handOrigin, ignore_monsters, edict(), &tr );
+	if( pObject && !tr.fStartSolid &&
+		( tr.flFraction == 1.0f || tr.pHit == pObject->edict() ||
+		// a non-solid control is never hit: a hand on one (of6a2's mortar controls, 7 units wide) sits
+		// in the panel around it, and a control set in a wall is behind its face
+		TraceEndsAtObject( tr, pObject ) ||
+		// a hand on a display dial may sit in it or in the desk around it
+		( pDisplay && ( tr.pHit == pDisplay->edict() ||
+			( tr.vecEndPos - pDisplay->pev->origin ).Length() < PLAYER_HAND_DIAL_DISPLAY_RADIUS ) ) ) )
 	{
 		const int caps = pObject->ObjectCaps();
 		BOOL usingObject = FALSE;
@@ -1848,6 +1981,9 @@ void CBasePlayer::PlayerUseInternal( BOOL highlightActionables, const Vector &ha
 			}
 			else
 				CLIENT_COMMAND( edict(), "vr_haptic 250 %d 1\n", hapticHand );
+			// tells the engine this click used something, so holding it (a charger) does not also
+			// cycle the laser (vr_laser_cycle 2)
+			CLIENT_COMMAND( edict(), "vr_use_hit 1\n" );
 			pObject->Use( this, this, USE_SET, 1 );
 		}
 		else if( useReleased )
@@ -1869,6 +2005,129 @@ void CBasePlayer::PlayerUseInternal( BOOL highlightActionables, const Vector &ha
 	{
 		if( usePressed )
 			EMIT_SOUND( ENT( pev ), CHAN_ITEM, "common/wpn_denyselect.wav", 0.4, ATTN_NORM );
+	}
+}
+
+// Touch use (as in the Half-Life: VR mod): a hand that touches a button, a use-only door or a charger
+// uses it, no button or gesture needed. Brush entities only, so scientists and guards (use = follow)
+// and items keep needing the use button; mounted guns, pushables, dials and train controls too
+// (grabbing or turning, not pressing). Impulse controls fire once when the hand arrives (again
+// after it left), on/off ones are released when it leaves, chargers run while the hand stays.
+#define PLAYER_HAND_TOUCH_MARGIN (float)2 // ~5 cm around the brush
+
+static BOOL IsTouchUsable( CBaseEntity *pObject )
+{
+	const char *model = FStringNull( pObject->pev->model ) ? NULL : STRING( pObject->pev->model );
+	if( !pObject->IsBSPModel() || !model || model[0] != '*' )
+		return FALSE;
+	const char *classname = STRING( pObject->pev->classname );
+	if( !strncmp( classname, "func_tank", 9 ) || !strcmp( classname, "func_pushable" ) ||
+		!strcmp( classname, "momentary_rot_button" ) || !strcmp( classname, "momentary_door" ) )
+		return FALSE;
+	const int caps = pObject->ObjectCaps();
+	if( caps & FCAP_DIRECTIONAL_USE )
+		return FALSE;
+	if( caps & FCAP_CONTINUOUS_USE )
+		return !strcmp( classname, "func_healthcharger" ) || !strcmp( classname, "func_recharge" );
+	return ( caps & ( FCAP_IMPULSE_USE | FCAP_ONOFF_USE )) != 0;
+}
+
+static float HandDistanceOutsideBox( const Vector &hand, const Vector &mins, const Vector &maxs )
+{
+	float distance = 0.0f;
+	for( int i = 0; i < 3; i++ )
+	{
+		const float outside = Q_max( Q_max( mins[i] - hand[i], hand[i] - maxs[i] ), 0.0f );
+		distance += outside * outside;
+	}
+	return sqrt( distance );
+}
+
+// The box a hand has to touch. Mappers put invisible use boxes in front of levers (of5a2's pit drone
+// doors: 16x72x64 in front of a 6 units thin func_rot_button), generous for a flat crosshair but a
+// door-sized press zone for a hand. For an invisible control whose target is a visible brush, only
+// the part of its box that overlaps the target's model (at rest) counts.
+static void TouchUseBox( CBaseEntity *pObject, Vector &mins, Vector &maxs )
+{
+	mins = pObject->pev->absmin;
+	maxs = pObject->pev->absmax;
+	if( pObject->pev->rendermode == kRenderNormal || pObject->pev->renderamt > 0 || FStringNull( pObject->pev->target ) )
+		return;
+	CBaseEntity *pTarget = UTIL_FindEntityByTargetname( NULL, STRING( pObject->pev->target ) );
+	if( !pTarget || !pTarget->IsBSPModel() || ( pTarget->pev->effects & EF_NODRAW ) ||
+		( pTarget->pev->rendermode != kRenderNormal && pTarget->pev->renderamt == 0 ) )
+		return;
+	Vector overlapMins, overlapMaxs;
+	for( int i = 0; i < 3; i++ )
+	{
+		overlapMins[i] = Q_max( mins[i], pTarget->pev->origin[i] + pTarget->pev->mins[i] );
+		overlapMaxs[i] = Q_min( maxs[i], pTarget->pev->origin[i] + pTarget->pev->maxs[i] );
+		if( overlapMins[i] > overlapMaxs[i] )
+			return; // target somewhere else (a door far away): the box is all there is to touch
+	}
+	mins = overlapMins;
+	maxs = overlapMaxs;
+}
+
+void CBasePlayer::VRTouchUse( BOOL poseFresh )
+{
+	const BOOL active = poseFresh && IsAlive() && CVAR_GET_FLOAT( "vr_touch_use" ) != 0.0f;
+
+	VRTouchUseHand( active ? GetWeaponPosition() : g_vecZero, active ? 0 : -1 );
+	VRTouchUseHand( active ? GetOffhandPosition() : g_vecZero, active ? 1 : -2 );
+}
+
+// index 0/1 = weapon/off hand; -1/-2 = that hand stopped touching anything
+void CBasePlayer::VRTouchUseHand( const Vector &hand, int index )
+{
+	const int slot = index >= 0 ? index : -index - 1;
+	CBaseEntity *pTouched = NULL;
+
+	if( index >= 0 )
+	{
+		CBaseEntity *pObject = NULL;
+		float best = PLAYER_HAND_TOUCH_MARGIN;
+		while( ( pObject = UTIL_FindEntityInSphere( pObject, hand, PLAYER_HAND_TOUCH_MARGIN + 1.0f ) ) != NULL )
+		{
+			if( !IsTouchUsable( pObject ) )
+				continue;
+			Vector mins, maxs;
+			TouchUseBox( pObject, mins, maxs );
+			const float distance = HandDistanceOutsideBox( hand, mins, maxs );
+			if( distance > best )
+				continue;
+			// not through a wall: traced from the eye (a hand pressed into a button starts in solid),
+			// reaching the hand, the object, or the face it sits in
+			TraceResult tr;
+			UTIL_TraceLine( EyePosition(), hand, ignore_monsters, edict(), &tr );
+			if( tr.fStartSolid || !( tr.flFraction == 1.0f || tr.pHit == pObject->edict() || TraceEndsAtObject( tr, pObject ) ) )
+				continue;
+			pTouched = pObject;
+			best = distance;
+		}
+	}
+
+	CBaseEntity *pPrevious = m_hVRTouchUse[slot];
+	const int hapticHand = slot ? -2 : -1;
+	if( pTouched != pPrevious )
+	{
+		if( pPrevious && ( pPrevious->ObjectCaps() & FCAP_ONOFF_USE ) )
+			pPrevious->Use( this, this, USE_SET, 0 );
+		m_hVRTouchUse[slot] = pTouched;
+		if( pTouched )
+			ALERT( at_aiconsole, "VR touch use: %s hand at %.0f %.0f %.0f on %s (%s)\n", slot ? "off" : "weapon",
+				hand.x, hand.y, hand.z, STRING( pTouched->pev->classname ), STRING( pTouched->pev->target ) );
+		if( pTouched && !( pTouched->ObjectCaps() & FCAP_CONTINUOUS_USE ) )
+		{
+			CLIENT_COMMAND( edict(), "vr_haptic 250 %d 1\n", hapticHand );
+			pTouched->Use( this, this, USE_SET, 1 );
+		}
+	}
+	if( pTouched && ( pTouched->ObjectCaps() & FCAP_CONTINUOUS_USE ) )
+	{
+		m_afPhysicsFlags |= PFLAG_USING;
+		CLIENT_COMMAND( edict(), "vr_haptic 10 %d %f\n", hapticHand, sin( gpGlobals->time * 12.0f ) * 0.6f );
+		pTouched->Use( this, this, USE_SET, 1 );
 	}
 }
 

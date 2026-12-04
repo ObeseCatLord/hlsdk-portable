@@ -107,7 +107,9 @@ int CCrowbar::AddToPlayer( CBasePlayer *pPlayer )
 
 BOOL CCrowbar::Deploy()
 {
-	return DefaultDeploy( "models/v_crowbar.mdl", "models/p_crowbar.mdl", CROWBAR_DRAW, "crowbar" );
+	// VR: the crowbar comes out ready in the hand (grabbed from the shoulder), no draw animation
+	return DefaultDeploy( "models/v_crowbar.mdl", "models/p_crowbar.mdl",
+		m_pPlayer->HasFreshVRPose() ? CROWBAR_IDLE : CROWBAR_DRAW, "crowbar" );
 }
 
 void CCrowbar::Holster( int skiplocal /* = 0 */ )
@@ -399,10 +401,18 @@ void CCrowbar::CheckPhysicalSwing( float speed )
 {
 	TraceResult tr;
 	UTIL_MakeVectors( m_pPlayer->GetWeaponViewAngles() );
-	const Vector vecSrc = m_pPlayer->GetWeaponPosition();
+	Vector vecSrc = m_pPlayer->GetWeaponPosition();
 	const Vector vecEnd = vecSrc + gpGlobals->v_up * CROWBAR_PHYSICAL_LENGTH;
 
 	UTIL_TraceLine( vecSrc, vecEnd, dont_ignore_monsters, ENT( m_pPlayer->pev ), &tr );
+	// The hand is often already inside the wall or crate when the swing gets fast enough
+	// (arms reach past the player hull), so the trace started solid and the hit was lost:
+	// no damage, no sound. Then trace from the eyes to the head of the weapon instead.
+	if( tr.fStartSolid || tr.fAllSolid )
+	{
+		vecSrc = m_pPlayer->EyePosition();
+		UTIL_TraceLine( vecSrc, vecEnd, dont_ignore_monsters, ENT( m_pPlayer->pev ), &tr );
+	}
 	if( tr.fStartSolid || tr.fAllSolid || tr.flFraction >= 1.0f )
 		return;
 
@@ -415,7 +425,9 @@ void CCrowbar::CheckPhysicalSwing( float speed )
 
 	ClearMultiDamage();
 	pEntity->TraceAttack( m_pPlayer->pev,
-		gSkillData.plrDmgCrowbar * ( speed / CROWBAR_MIN_PHYSICAL_SWING_SPEED ) /
+		// speed is in game units/s (~40 per metre): uncapped, a normal swing did 4-8x the stock
+		// damage and gibbed zombies in one hit; cap at 2x so swing speed matters without one-shots
+		gSkillData.plrDmgCrowbar * Q_min( speed / CROWBAR_MIN_PHYSICAL_SWING_SPEED, 2.0f ) /
 			m_flPhysicalHitCount,
 		gpGlobals->v_up, &tr, DMG_CLUB );
 	ApplyMultiDamage( m_pPlayer->pev, m_pPlayer->pev );
