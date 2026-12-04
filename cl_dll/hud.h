@@ -110,6 +110,7 @@ public:
 	void Think( void );
 	void Reset( void );
 	int DrawWList( float flTime );
+	int DrawPointerWList( void );
 	int MsgFunc_CurWeapon( const char *pszName, int iSize, void *pbuf );
 	int MsgFunc_WeaponList( const char *pszName, int iSize, void *pbuf );
 	int MsgFunc_AmmoX( const char *pszName, int iSize, void *pbuf );
@@ -415,6 +416,8 @@ private:
 	HSPRITE m_hSprite1, m_hSprite2, m_hSprite3, m_hSprite4;
 
 	int m_fOn;
+	HSPRITE m_hWhite;
+	friend void VR_DrawNightvision( void );
 	int m_iFrame, m_nFrameCount;
 };
 
