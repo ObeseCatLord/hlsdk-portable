@@ -255,6 +255,7 @@ def configure(conf):
 		pass
 	else:
 		conf.env.append_unique('CXXFLAGS', ['-Wno-invalid-offsetof', '-fno-exceptions'])
+	if conf.env.DEST_OS != 'win32' and conf.env.COMPILER_CC != 'owcc':
 		conf.define('stricmp', 'strcasecmp', quote=False)
 		conf.define('strnicmp', 'strncasecmp', quote=False)
 		conf.define('_snprintf', 'snprintf', quote=False)
