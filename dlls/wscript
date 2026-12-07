@@ -61,6 +61,12 @@ def build(bld):
 		# on Windows or if no gamedll_osx or gamedll_linux is set, use default gamedll key
 		server_dll_name = bld.env.SERVER_LIBRARY_NAME
 
+	# Win32 Xash resolves the undecorated GoldSrc entry point. Keep WINAPI's
+	# calling convention and expose an undecorated alias under MinGW.
+	linkflags = []
+	if bld.env.DEST_OS == 'win32' and bld.env.COMPILER_CC == 'gcc':
+		linkflags.append('-Wl,--add-stdcall-alias')
+
 	bld.shlib(
 		source   = source,
 		target   = server_dll_name + bld.env.POSTFIX,
@@ -69,6 +75,7 @@ def build(bld):
 		includes = includes,
 		defines  = defines,
 		use      = 'vcs_info',
+		linkflags = linkflags,
 		install_path = install_path,
 		idx = bld.get_taskgen_count()
 	)
